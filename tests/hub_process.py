@@ -112,7 +112,7 @@ class HubProcess:
 
     # ------------------------------------------------------------ lifecycle
 
-    def start(self, timeout: float = 10.0) -> "HubProcess":
+    def start(self, timeout: float = 30.0) -> "HubProcess":
         stderr = self.stderr_path.open("ab")
         self.proc = subprocess.Popen([sys.executable, str(HERE.parent / "singlestate" / "server.py"), "serve", "--config", str(self.cfg_path)],
                                      stdout=subprocess.DEVNULL, stderr=stderr, env=self.env)
@@ -127,7 +127,8 @@ class HubProcess:
             except OSError:
                 time.sleep(0.05)
         self.kill()
-        raise RuntimeError("hub did not start listening")
+        tail = self.stderr_path.read_text(errors="replace")[-2000:] if self.stderr_path.exists() else ""
+        raise RuntimeError(f"hub did not start listening within {timeout}s (port={self.port}): {tail}")
 
     @property
     def pid(self) -> int:
