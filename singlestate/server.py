@@ -86,6 +86,13 @@ class MemoryHubHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def server_bind(self) -> None:
+        # Skip HTTPServer.server_bind()'s socket.getfqdn() reverse-DNS lookup (can stall 10-30s on macOS).
+        import socketserver
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = str(self.server_address[0])
+        self.server_port = int(self.server_address[1])
+
     def __init__(self, settings: ServerSettings, service: HubService, tokens: TokenRegistry):
         self.settings = settings
         self.service = service
