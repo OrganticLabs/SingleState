@@ -1,5 +1,7 @@
 # SingleState
 
+[![CI](https://github.com/OrganticLabs/SingleState/actions/workflows/ci.yml/badge.svg)](https://github.com/OrganticLabs/SingleState/actions/workflows/ci.yml) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE) [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](README.md#prerequisites)
+
 SingleState is a small, self-hosted **shared memory service for AI agents and the people who work with them**. Agents
 write decisions and receipts to an append-only ledger, read back what is *currently* true, correct earlier
 decisions without losing history, and see freshness and conflict markers on everything they read.
@@ -19,7 +21,7 @@ decisions without losing history, and see freshness and conflict markers on ever
 ## Quickstart (about 2 minutes)
 
 ```bash
-git clone https://github.com/organticlabs/singlestate.git && cd singlestate
+git clone https://github.com/OrganticLabs/SingleState.git && cd singlestate
 
 # 1. Create a blank install: private dirs, config, empty ledger, ONE registered scope, ONE scoped token.
 python3 singlestate/server.py init --dir ./singlestate-data --scope my-project
