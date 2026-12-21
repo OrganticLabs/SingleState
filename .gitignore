@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.env
+*.db
+*.db-wal
+*.db-shm
+tokens.json
+singlestate-data/
+state/
+*.jsonl

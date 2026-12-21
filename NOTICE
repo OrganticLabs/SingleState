@@ -1,0 +1,10 @@
+SingleState
+Copyright 2026 Brand Farm Holdings / Organtic Labs
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Design and developer-experience inspiration (including guided multi-client setup ergonomics,
+previewable multi-source memory import workflows, and SQLite startup integrity checks) was
+informed in part by comparative review of Midas (commit 6bc7ee2, MIT License). All SingleState
+code in this repository is a clean-room Python standard-library implementation. See
+THIRD_PARTY_NOTICES.md for the full third-party attribution notice.

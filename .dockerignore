@@ -1,0 +1,4 @@
+*
+!singlestate/*.py
+!singlestate/schema.sql
+!deploy/container_entrypoint.py
