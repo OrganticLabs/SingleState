@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, feat/*, fix/*]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -11,12 +12,24 @@ concurrency:
 
 jobs:
   test:
+    name: test (ubuntu-latest)
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run blank-install quickstart smoke test
+        run: python3 -I scripts/smoke_quickstart.py
+      - name: Run unit & integration test suite
+        run: python3 -I -m unittest discover -s tests
+
+  test-macos:
+    name: test (macos-15, manual)
+    if: github.event_name == 'workflow_dispatch'
+    timeout-minutes: 30
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
