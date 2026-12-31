@@ -25,14 +25,14 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from approval_verifier import ApprovalVerifier, append_verified_event, parse_rfc3339
-from auth import (P_EVENTS_ATTRIBUTE, P_EVENTS_READ, P_EVENTS_WRITE, P_EXPORT, P_HEALTH,
+from auth import (P_CRITICAL_SUPERSEDE, P_EVENTS_ATTRIBUTE, P_EVENTS_READ, P_EVENTS_WRITE, P_EXPORT, P_HEALTH,
                   P_SOULS_PROPOSE, P_SOULS_READ, P_STARTUP, PRIVATE_SCOPE_PREFIX, Principal)
 from store import (CAPTURE_MODES, DEFAULT_ORG_ID, EPISTEMIC_STATUSES, EXECUTION_STATUSES, IMPORTANCE_LEVELS,
-                   ConcurrencyConflict, EventValidationError, IdempotencyMismatch, MemoryStore,
-                   UnknownParentEvent, utc_now)
+                   ConcurrencyConflict, CriticalHoldDowngradeError, CrossScopeSupersessionError,
+                   EventValidationError, IdempotencyMismatch, MemoryStore, UnknownParentEvent, utc_now)
 
 SERVICE_NAME = "singlestate"
-SERVICE_VERSION = "0.1.0"
+SERVICE_VERSION = "0.1.1"
 HUB_SOURCE_SYSTEM = "singlestate"
 RECENT_WINDOW = timedelta(hours=48)
 DEFAULT_TTL_SECONDS = 3600
@@ -294,6 +294,51 @@ class HubService:
         if str(event.get("event_type") or "").startswith("soul."):
             raise HubError(400, "INVALID_EVENT", "soul.* events must go through the soul proposal operation")
 
+        # Fail-closed supersession parent authority & critical-hold protection (v0.1.1):
+        # Every supersession parent must belong to a scope writable by this runtime AND match the child's
+        # project_scope. Active critical events/holds may only be superseded by their original actor or a
+        # runtime with events:supersede_critical, and VERIFIED_CURRENT critical holds cannot be silently
+        # downgraded to UNVERIFIED_REPORT or PROPOSAL.
+        checked_parents = list(dict.fromkeys([
+            *(supersedes or []),
+            *([expected_head] if expected_head else []),
+        ]))
+        for pid in checked_parents:
+            parent_row = self.store.get_event(pid, event["org_id"])
+            if parent_row is None:
+                continue  # append_event raises UnknownParentEvent (422) atomically
+            parent_scope = parent_row["project_scope"]
+            if not principal.can_write_scope(parent_scope):
+                self.security_event(principal, "SUPERSESSION_SCOPE_DENIED",
+                                    parent_event_id=pid, project_scope=scope)
+                raise HubError(403, "DENIED", "cannot supersede parent event outside writable project_scope")
+            if scope and parent_scope != scope:
+                self.security_event(principal, "SUPERSESSION_CROSS_SCOPE_DENIED",
+                                    parent_event_id=pid, project_scope=scope)
+                raise HubError(422, "SUPERSESSION_SCOPE_VIOLATION",
+                               "parent and child events must share the same project_scope")
+            if parent_row["importance"] == "critical":
+                is_owner_actor = (parent_row["actor_id"] == principal.agent_id)
+                is_exec_approved = (parent_row["execution_status"] == "executive_approved")
+                if is_exec_approved and not principal.can(P_CRITICAL_SUPERSEDE):
+                    self.security_event(principal, "CRITICAL_SUPERSESSION_DENIED",
+                                        parent_event_id=pid, project_scope=scope)
+                    raise HubError(403, "DENIED",
+                                   "superseding an executive_approved critical event requires events:supersede_critical")
+                if not (principal.can(P_CRITICAL_SUPERSEDE) or is_owner_actor):
+                    self.security_event(principal, "CRITICAL_SUPERSESSION_DENIED",
+                                        parent_event_id=pid, project_scope=scope)
+                    raise HubError(403, "DENIED",
+                                   "only the original actor or a runtime with events:supersede_critical may supersede a critical event")
+                if parent_row["epistemic_status"] == "VERIFIED_CURRENT":
+                    child_epi = event.get("epistemic_status")
+                    if child_epi in ("UNVERIFIED_REPORT", "PROPOSAL"):
+                        self.security_event(principal, "CRITICAL_DOWNGRADE_DENIED",
+                                            parent_event_id=pid, project_scope=scope,
+                                            attempted_epistemic_status=child_epi)
+                        raise HubError(403, "DENIED",
+                                       "cannot downgrade a VERIFIED_CURRENT critical event to an unverified or proposal status")
+
         try:
             result = append_verified_event(self.store, self.verifier, event, supersedes, expected_head)
         except EventValidationError as exc:
@@ -304,6 +349,12 @@ class HubService:
                            current_heads=exc.current_heads) from None
         except IdempotencyMismatch as exc:
             raise HubError(409, "IDEMPOTENCY_MISMATCH", str(exc)) from None
+        except CriticalHoldDowngradeError as exc:
+            self.security_event(principal, "CRITICAL_DOWNGRADE_DENIED",
+                                project_scope=scope, detail=str(exc))
+            raise HubError(403, "DENIED", str(exc)) from None
+        except CrossScopeSupersessionError as exc:
+            raise HubError(422, "SUPERSESSION_SCOPE_VIOLATION", str(exc)) from None
         except UnknownParentEvent as exc:
             raise HubError(422, "UNKNOWN_PARENT_EVENT", str(exc)) from None
         except sqlite3.IntegrityError as exc:
@@ -558,13 +609,13 @@ class HubService:
             event_type_prefixes=("task.",), exclude_execution_statuses=TERMINAL_EXECUTION, limit=50, **common), now)
 
         banners = []
-        by_corr: dict[str, list[dict[str, Any]]] = {}
+        by_corr: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for c in conflicts:
-            by_corr.setdefault(c["correlation_id"], []).append(c)
-        for corr, branches in sorted(by_corr.items()):
+            by_corr.setdefault((c["project_scope"], c["correlation_id"]), []).append(c)
+        for (c_scope, corr), branches in sorted(by_corr.items()):
             desc = " vs. ".join(f"{b['event_id']} via {b['channel']} at {b['occurred_at']}" for b in branches)
             banners.append(f"[CONFLICT_UNRESOLVED on correlation_id='{corr}': {len(branches)} competing active "
-                           f"branches detected ({desc}). You MUST query the authoritative source before "
+                           f"branches detected in scope '{c_scope}' ({desc}). You MUST query the authoritative source before "
                            f"stating current truth.]")
         stale_board = [b["correlation_id"] for b in board if b["_freshness"]["is_stale"]]
         if stale_board:

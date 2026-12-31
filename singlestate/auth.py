@@ -43,13 +43,14 @@ DEFAULT_SHARED_SCOPES = frozenset({"shared"})
 P_EVENTS_WRITE = "events:write"
 P_EVENTS_READ = "events:read"
 P_EVENTS_ATTRIBUTE = "events:attribute_other_actor"  # write receipts whose actor_id != own agent_id
+P_CRITICAL_SUPERSEDE = "events:supersede_critical"   # supersede critical holds/events authored by other actors
 P_STARTUP = "startup:read"
 P_EXPORT = "export:read"
 P_SOULS_READ = "souls:read"
 P_SOULS_PROPOSE = "souls:propose"
 P_HEALTH = "health:read"
-ALL_PERMISSIONS = frozenset({P_EVENTS_WRITE, P_EVENTS_READ, P_EVENTS_ATTRIBUTE, P_STARTUP, P_EXPORT,
-                             P_SOULS_READ, P_SOULS_PROPOSE, P_HEALTH})
+ALL_PERMISSIONS = frozenset({P_EVENTS_WRITE, P_EVENTS_READ, P_EVENTS_ATTRIBUTE, P_CRITICAL_SUPERSEDE,
+                             P_STARTUP, P_EXPORT, P_SOULS_READ, P_SOULS_PROPOSE, P_HEALTH})
 _AGENT_BASE = frozenset({P_EVENTS_WRITE, P_EVENTS_READ, P_STARTUP, P_EXPORT, P_SOULS_READ,
                          P_SOULS_PROPOSE, P_HEALTH})
 
@@ -59,7 +60,7 @@ PROFILES: dict[str, frozenset[str]] = {
     "agent": _AGENT_BASE,
     "agent-no-export": _AGENT_BASE - {P_EXPORT},
     "reader": frozenset({P_EVENTS_READ, P_HEALTH}),
-    "gateway": _AGENT_BASE | {P_EVENTS_ATTRIBUTE},
+    "gateway": _AGENT_BASE | {P_EVENTS_ATTRIBUTE, P_CRITICAL_SUPERSEDE},
 }
 DEFAULT_PROFILE = "agent"
 _NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")

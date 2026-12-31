@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS event_supersessions (
 
 CREATE INDEX IF NOT EXISTS idx_events_org_correlation ON events(org_id, correlation_id, occurred_at);
 CREATE INDEX IF NOT EXISTS idx_events_org_scope ON events(org_id, project_scope, occurred_at);
+CREATE INDEX IF NOT EXISTS idx_events_org_scope_correlation ON events(org_id, project_scope, correlation_id, occurred_at);
 CREATE INDEX IF NOT EXISTS idx_supersessions_parent ON event_supersessions(parent_event_id);
 
 -- Database-level immutability triggers
@@ -70,15 +71,18 @@ BEGIN
     SELECT RAISE(ABORT, 'APPEND_ONLY_VIOLATION: supersession edges cannot be deleted.');
 END;
 
--- Edges must stay within one (org_id, correlation_id) chain so active_events grouping stays coherent.
+-- Edges must stay within one (org_id, project_scope, correlation_id) chain so cross-scope
+-- supersession is impossible even at the SQLite layer and active_events grouping stays scope-isolated.
 CREATE TRIGGER IF NOT EXISTS enforce_supersessions_same_chain BEFORE INSERT ON event_supersessions
 WHEN NOT EXISTS (
     SELECT 1 FROM events c JOIN events p
-      ON p.org_id = c.org_id AND p.correlation_id = c.correlation_id
+      ON p.org_id = c.org_id
+     AND p.project_scope = c.project_scope
+     AND p.correlation_id = c.correlation_id
     WHERE c.event_id = NEW.child_event_id AND p.event_id = NEW.parent_event_id
 )
 BEGIN
-    SELECT RAISE(ABORT, 'SUPERSESSION_SCOPE_VIOLATION: parent and child must share org_id and correlation_id.');
+    SELECT RAISE(ABORT, 'SUPERSESSION_SCOPE_VIOLATION: parent and child must share org_id, project_scope, and correlation_id.');
 END;
 
 -- Acyclicity: a child may only gain parents while it has no descendants of its own. Since every parent
@@ -108,12 +112,12 @@ FROM events e
 LEFT JOIN event_supersessions s ON s.parent_event_id = e.event_id
 WHERE s.child_event_id IS NULL;
 
--- Active resolution view surfacing branch conflicts (scoped by org_id + correlation_id)
+-- Active resolution view surfacing branch conflicts (strictly scoped by org_id + project_scope + correlation_id)
 CREATE VIEW IF NOT EXISTS active_events AS
 WITH head_counts AS (
-    SELECT org_id, correlation_id, COUNT(*) AS active_branch_count
+    SELECT org_id, project_scope, correlation_id, COUNT(*) AS active_branch_count
     FROM un_superseded_leaves
-    GROUP BY org_id, correlation_id
+    GROUP BY org_id, project_scope, correlation_id
 )
 SELECT
     l.*,
@@ -121,4 +125,7 @@ SELECT
     CASE WHEN hc.active_branch_count > 1 THEN 'CONFLICT_UNRESOLVED' ELSE 'NONE' END AS conflict_status,
     CASE WHEN hc.active_branch_count > 1 THEN 'CONFLICTED' ELSE l.epistemic_status END AS effective_epistemic_status
 FROM un_superseded_leaves l
-JOIN head_counts hc ON hc.org_id = l.org_id AND hc.correlation_id = l.correlation_id;
+JOIN head_counts hc
+  ON hc.org_id = l.org_id
+ AND hc.project_scope = l.project_scope
+ AND hc.correlation_id = l.correlation_id;
