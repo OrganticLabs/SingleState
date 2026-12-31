@@ -122,9 +122,17 @@ def _canonical_payload_hash(event: dict[str, Any], supersedes: list[str]) -> str
 CAPTURE_MODES = ("adapter_auto", "agent_explicit")
 IMPORTANCE_LEVELS = ("critical", "operational", "informational")
 EPISTEMIC_STATUSES = ("VERIFIED_CURRENT", "VERIFIED_HISTORICAL", "CONFLICTED", "UNVERIFIED_REPORT", "PROPOSAL")
+EPISTEMIC_STRENGTH: dict[str, int] = {
+    "UNVERIFIED_REPORT": 0,
+    "PROPOSAL": 1,
+    "CONFLICTED": 2,
+    "VERIFIED_HISTORICAL": 3,
+    "VERIFIED_CURRENT": 4,
+}
 EXECUTION_STATUSES = ("requested", "accepted", "completed_unverified", "verified_complete", "reviewed",
                       "reviewer_accepted", "administrative_closure", "executive_approved",
                       "approval_claimed_unverified", "rejected", "failed")
+TERMINAL_EXECUTION_STATUSES = frozenset({"rejected", "failed"})
 
 MAX_QUERY_CHARS = 256
 MAX_QUERY_TERMS = 12
@@ -208,16 +216,20 @@ class MemoryStore:
             raise DatabaseIntegrityError(f"database integrity error on open: {exc}") from exc
 
     def _migrate_v011_scope_objects_unlocked(self) -> None:
-        """Upgrade pre-v0.1.1 trigger/view in place only when missing project_scope (zero DDL when current)."""
+        """Upgrade pre-v0.1.1 trigger/views in place only when missing project_scope (zero DDL when current)."""
         trig = self._conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='enforce_supersessions_same_chain'"
+        ).fetchone()
+        leaves_view = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='view' AND name='un_superseded_leaves'"
         ).fetchone()
         view = self._conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='view' AND name='active_events'"
         ).fetchone()
         needs_trig = trig is not None and "project_scope" not in (trig[0] or "")
+        needs_leaves = leaves_view is not None and "project_scope" not in (leaves_view[0] or "")
         needs_view = view is not None and "project_scope" not in (view[0] or "")
-        if not (needs_trig or needs_view):
+        if not (needs_trig or needs_leaves or needs_view):
             return
         self._conn.execute("BEGIN IMMEDIATE")
         try:
@@ -235,6 +247,21 @@ class MemoryStore:
                     BEGIN
                         SELECT RAISE(ABORT, 'SUPERSESSION_SCOPE_VIOLATION: parent and child must share org_id, project_scope, and correlation_id.');
                     END
+                """)
+            if needs_leaves:
+                self._conn.execute("DROP VIEW IF EXISTS un_superseded_leaves")
+                self._conn.execute("""
+                    CREATE VIEW un_superseded_leaves AS
+                    SELECT e.*
+                    FROM events e
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM event_supersessions s
+                        JOIN events c ON c.event_id = s.child_event_id
+                        WHERE s.parent_event_id = e.event_id
+                          AND c.org_id = e.org_id
+                          AND c.project_scope = e.project_scope
+                          AND c.correlation_id = e.correlation_id
+                    )
                 """)
             if needs_view:
                 self._conn.execute("DROP VIEW IF EXISTS active_events")
@@ -291,6 +318,7 @@ class MemoryStore:
         event: dict[str, Any],
         supersedes_event_ids: Iterable[str] | None = None,
         expected_head_event_id: str | None = None,
+        allow_critical_relaxation: bool = False,
     ) -> dict[str, Any]:
         """Append one event atomically with its supersession edges.
 
@@ -343,7 +371,7 @@ class MemoryStore:
 
                 for parent in parents:
                     found = conn.execute(
-                        "SELECT project_scope, importance, epistemic_status FROM events "
+                        "SELECT project_scope, importance, epistemic_status, execution_status, event_type FROM events "
                         "WHERE event_id = ? AND org_id = ?",
                         (parent, event["org_id"]),
                     ).fetchone()
@@ -353,14 +381,39 @@ class MemoryStore:
                         raise CrossScopeSupersessionError(
                             f"parent event {parent!r} belongs to a different project_scope than child event"
                         )
-                    if (
-                        found["importance"] == "critical"
-                        and found["epistemic_status"] == "VERIFIED_CURRENT"
-                        and event.get("epistemic_status") in ("UNVERIFIED_REPORT", "PROPOSAL")
-                    ):
-                        raise CriticalHoldDowngradeError(
-                            f"cannot downgrade VERIFIED_CURRENT critical event {parent!r} to {event.get('epistemic_status')!r}"
-                        )
+                    if found["importance"] == "critical":
+                        if not allow_critical_relaxation:
+                            if event.get("importance") != "critical":
+                                raise CriticalHoldDowngradeError(
+                                    f"cannot downgrade importance of critical event {parent!r} "
+                                    f"to {event.get('importance')!r} without events:supersede_critical"
+                                )
+                            parent_rank = EPISTEMIC_STRENGTH.get(found["epistemic_status"], -1)
+                            child_rank = EPISTEMIC_STRENGTH.get(event.get("epistemic_status"), -1)
+                            if child_rank < parent_rank:
+                                raise CriticalHoldDowngradeError(
+                                    f"cannot downgrade epistemic_status of critical event {parent!r} "
+                                    f"from {found['epistemic_status']!r} to {event.get('epistemic_status')!r} "
+                                    f"without events:supersede_critical"
+                                )
+                            if event.get("execution_status") in TERMINAL_EXECUTION_STATUSES:
+                                raise CriticalHoldDowngradeError(
+                                    f"cannot set terminal execution_status {event.get('execution_status')!r} "
+                                    f"on critical event {parent!r} without events:supersede_critical"
+                                )
+                            if event.get("event_type") != found["event_type"]:
+                                raise CriticalHoldDowngradeError(
+                                    f"cannot change event_type of critical event {parent!r} "
+                                    f"from {found['event_type']!r} to {event.get('event_type')!r} "
+                                    f"without events:supersede_critical"
+                                )
+                        elif (
+                            found["epistemic_status"] == "VERIFIED_CURRENT"
+                            and event.get("epistemic_status") in ("UNVERIFIED_REPORT", "PROPOSAL")
+                        ):
+                            raise CriticalHoldDowngradeError(
+                                f"cannot downgrade VERIFIED_CURRENT critical event {parent!r} to {event.get('epistemic_status')!r}"
+                            )
 
                 row = {
                     **{k: event.get(k) for k in EVENT_COLUMNS},
@@ -578,10 +631,20 @@ class MemoryStore:
             outer.append("active_branch_count <= 1")
         sql = (
             "SELECT * FROM (SELECT e.*, "
-            "NOT EXISTS (SELECT 1 FROM event_supersessions s WHERE s.parent_event_id = e.event_id) AS is_head, "
+            "NOT EXISTS ("
+            " SELECT 1 FROM event_supersessions s "
+            " JOIN events sc ON sc.event_id = s.child_event_id "
+            " WHERE s.parent_event_id = e.event_id "
+            "  AND sc.org_id = e.org_id AND sc.project_scope = e.project_scope AND sc.correlation_id = e.correlation_id"
+            ") AS is_head, "
             "(SELECT COUNT(*) FROM events l WHERE l.org_id = e.org_id "
             " AND l.project_scope = e.project_scope AND l.correlation_id = e.correlation_id "
-            " AND NOT EXISTS (SELECT 1 FROM event_supersessions s2 WHERE s2.parent_event_id = l.event_id)"
+            " AND NOT EXISTS ("
+            "  SELECT 1 FROM event_supersessions s2 "
+            "  JOIN events sc2 ON sc2.event_id = s2.child_event_id "
+            "  WHERE s2.parent_event_id = l.event_id "
+            "   AND sc2.org_id = l.org_id AND sc2.project_scope = l.project_scope AND sc2.correlation_id = l.correlation_id"
+            " )"
             ") AS active_branch_count, "
             f"{'f.rank' if text is not None else '0'} AS _rank, "
             "CASE e.epistemic_status "
@@ -607,13 +670,16 @@ class MemoryStore:
         return rows
 
     def supersession_edges(self, org_id: str, event_ids: Iterable[str]) -> list[tuple[str, str]]:
-        """(child_event_id, parent_event_id) edges touching ``event_ids`` (as child or parent)."""
+        """Same-chain (child_event_id, parent_event_id) edges touching ``event_ids`` (as child or parent)."""
         ids = list(event_ids)
         if not ids:
             return []
         marks = ", ".join("?" for _ in ids)
         sql = ("SELECT s.child_event_id, s.parent_event_id FROM event_supersessions s "
-               "JOIN events c ON c.event_id = s.child_event_id WHERE c.org_id = ? "
+               "JOIN events c ON c.event_id = s.child_event_id "
+               "JOIN events p ON p.event_id = s.parent_event_id "
+               "WHERE c.org_id = ? AND p.org_id = c.org_id "
+               "AND p.project_scope = c.project_scope AND p.correlation_id = c.correlation_id "
                f"AND (s.child_event_id IN ({marks}) OR s.parent_event_id IN ({marks}))")
         with self._lock:
             return [(r[0], r[1]) for r in self._conn.execute(sql, [org_id, *ids, *ids])]
@@ -625,10 +691,23 @@ class MemoryStore:
             conflicts = self._conn.execute(
                 "SELECT COUNT(*) FROM (SELECT DISTINCT project_scope, correlation_id FROM active_events "
                 "WHERE org_id = ? AND conflict_status = 'CONFLICT_UNRESOLVED')", (org_id,)).fetchone()[0]
+            cross_scope_edges = self._conn.execute(
+                "SELECT COUNT(*) FROM event_supersessions s "
+                "JOIN events c ON c.event_id = s.child_event_id "
+                "JOIN events p ON p.event_id = s.parent_event_id "
+                "WHERE (c.org_id = ? OR p.org_id = ?) "
+                "AND (c.project_scope != p.project_scope OR c.org_id != p.org_id)",
+                (org_id, org_id),
+            ).fetchone()[0]
             sources = self._conn.execute(
                 "SELECT source_system, MAX(recorded_at) AS last_recorded_at, MAX(occurred_at) AS last_occurred_at "
                 "FROM events WHERE org_id = ? GROUP BY source_system ORDER BY source_system", (org_id,)).fetchall()
-        return {"event_count": total, "unresolved_conflicts": conflicts, "sources": [dict(s) for s in sources]}
+        return {
+            "event_count": total,
+            "unresolved_conflicts": conflicts,
+            "cross_scope_supersession_edges": cross_scope_edges,
+            "sources": [dict(s) for s in sources],
+        }
 
     def rebuild_fts(self) -> None:
         with self._lock:

@@ -28,8 +28,9 @@ from approval_verifier import ApprovalVerifier, append_verified_event, parse_rfc
 from auth import (P_CRITICAL_SUPERSEDE, P_EVENTS_ATTRIBUTE, P_EVENTS_READ, P_EVENTS_WRITE, P_EXPORT, P_HEALTH,
                   P_SOULS_PROPOSE, P_SOULS_READ, P_STARTUP, PRIVATE_SCOPE_PREFIX, Principal)
 from store import (CAPTURE_MODES, DEFAULT_ORG_ID, EPISTEMIC_STATUSES, EXECUTION_STATUSES, IMPORTANCE_LEVELS,
-                   ConcurrencyConflict, CriticalHoldDowngradeError, CrossScopeSupersessionError,
-                   EventValidationError, IdempotencyMismatch, MemoryStore, UnknownParentEvent, utc_now)
+                   TERMINAL_EXECUTION_STATUSES, ConcurrencyConflict, CriticalHoldDowngradeError,
+                   CrossScopeSupersessionError, EventValidationError, IdempotencyMismatch, MemoryStore,
+                   UnknownParentEvent, utc_now)
 
 SERVICE_NAME = "singlestate"
 SERVICE_VERSION = "0.1.1"
@@ -39,7 +40,7 @@ DEFAULT_TTL_SECONDS = 3600
 # Live task/calendar state is owned elsewhere; cached receipts of it go stale quickly.
 DEFAULT_TTL_BY_PREFIX = {"task.": 300, "calendar.": 900}
 COMMITMENT_PREFIXES = ("calendar.", "commitment.")
-TERMINAL_EXECUTION = ("rejected", "failed")
+TERMINAL_EXECUTION = tuple(sorted(TERMINAL_EXECUTION_STATUSES))
 NORMATIVE_SOUL_SECTIONS = frozenset({"identity", "authority", "security_boundaries", "delegation_rules",
                                      "standing_preferences"})
 SOUL_FILE_SUFFIX = "_SOUL.md"
@@ -297,8 +298,10 @@ class HubService:
         # Fail-closed supersession parent authority & critical-hold protection (v0.1.1):
         # Every supersession parent must belong to a scope writable by this runtime AND match the child's
         # project_scope. Active critical events/holds may only be superseded by their original actor or a
-        # runtime with events:supersede_critical, and VERIFIED_CURRENT critical holds cannot be silently
-        # downgraded to UNVERIFIED_REPORT or PROPOSAL.
+        # runtime with events:supersede_critical; critical-hold preservation invariants (importance,
+        # epistemic strength, non-terminal status, event_type) are enforced atomically inside the store
+        # transaction after approval verification runs.
+        can_supersede_critical = principal.can(P_CRITICAL_SUPERSEDE)
         checked_parents = list(dict.fromkeys([
             *(supersedes or []),
             *([expected_head] if expected_head else []),
@@ -320,27 +323,26 @@ class HubService:
             if parent_row["importance"] == "critical":
                 is_owner_actor = (parent_row["actor_id"] == principal.agent_id)
                 is_exec_approved = (parent_row["execution_status"] == "executive_approved")
-                if is_exec_approved and not principal.can(P_CRITICAL_SUPERSEDE):
+                if is_exec_approved and not can_supersede_critical:
                     self.security_event(principal, "CRITICAL_SUPERSESSION_DENIED",
                                         parent_event_id=pid, project_scope=scope)
                     raise HubError(403, "DENIED",
                                    "superseding an executive_approved critical event requires events:supersede_critical")
-                if not (principal.can(P_CRITICAL_SUPERSEDE) or is_owner_actor):
+                if not (can_supersede_critical or is_owner_actor):
                     self.security_event(principal, "CRITICAL_SUPERSESSION_DENIED",
                                         parent_event_id=pid, project_scope=scope)
                     raise HubError(403, "DENIED",
                                    "only the original actor or a runtime with events:supersede_critical may supersede a critical event")
-                if parent_row["epistemic_status"] == "VERIFIED_CURRENT":
-                    child_epi = event.get("epistemic_status")
-                    if child_epi in ("UNVERIFIED_REPORT", "PROPOSAL"):
-                        self.security_event(principal, "CRITICAL_DOWNGRADE_DENIED",
-                                            parent_event_id=pid, project_scope=scope,
-                                            attempted_epistemic_status=child_epi)
-                        raise HubError(403, "DENIED",
-                                       "cannot downgrade a VERIFIED_CURRENT critical event to an unverified or proposal status")
 
         try:
-            result = append_verified_event(self.store, self.verifier, event, supersedes, expected_head)
+            result = append_verified_event(
+                self.store,
+                self.verifier,
+                event,
+                supersedes,
+                expected_head,
+                allow_critical_relaxation=can_supersede_critical,
+            )
         except EventValidationError as exc:
             raise HubError(400, "INVALID_EVENT", str(exc)) from None
         except ConcurrencyConflict as exc:
@@ -807,6 +809,7 @@ class HubService:
             "wal_within_limit": wal <= 16 * 1024 * 1024,
             "backup_verified": bool(backup.get("verified")),
             "no_unresolved_conflicts": stats["unresolved_conflicts"] == 0,
+            "no_cross_scope_supersession_edges": stats["cross_scope_supersession_edges"] == 0,
         }
         return {
             "status": "ok" if checks["wal_within_limit"] else "degraded",
@@ -817,7 +820,8 @@ class HubService:
                          "wal_bytes": wal, "wal_limit_bytes": 16 * 1024 * 1024,
                          "journal_mode": self.store.pragma("journal_mode"),
                          "event_count": stats["event_count"],
-                         "unresolved_conflict_chains": stats["unresolved_conflicts"]},
+                         "unresolved_conflict_chains": stats["unresolved_conflicts"],
+                         "cross_scope_supersession_edges": stats["cross_scope_supersession_edges"]},
             "backup": backup,
             "external_sync": lag,
             "checks": checks,

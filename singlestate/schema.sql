@@ -105,12 +105,19 @@ BEGIN
     VALUES (NEW.rowid, NEW.summary, NEW.event_type, NEW.correlation_id, NEW.source_ref);
 END;
 
--- Leaf events that have NOT been superseded
+-- Leaf events that have NOT been superseded within their own (org_id, project_scope, correlation_id) chain.
+-- Legacy cross-scope edges (pre-v0.1.1) are ignored without mutating the append-only ledger.
 CREATE VIEW IF NOT EXISTS un_superseded_leaves AS
 SELECT e.*
 FROM events e
-LEFT JOIN event_supersessions s ON s.parent_event_id = e.event_id
-WHERE s.child_event_id IS NULL;
+WHERE NOT EXISTS (
+    SELECT 1 FROM event_supersessions s
+    JOIN events c ON c.event_id = s.child_event_id
+    WHERE s.parent_event_id = e.event_id
+      AND c.org_id = e.org_id
+      AND c.project_scope = e.project_scope
+      AND c.correlation_id = e.correlation_id
+);
 
 -- Active resolution view surfacing branch conflicts (strictly scoped by org_id + project_scope + correlation_id)
 CREATE VIEW IF NOT EXISTS active_events AS

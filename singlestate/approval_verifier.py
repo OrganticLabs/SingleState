@@ -546,6 +546,7 @@ def append_verified_event(
     event: Mapping[str, Any],
     supersedes_event_ids: Iterable[str] | None = None,
     expected_head_event_id: str | None = None,
+    allow_critical_relaxation: bool = False,
 ) -> dict[str, Any]:
     """The only write path the API layer should expose for agent runtimes.
 
@@ -560,6 +561,11 @@ def append_verified_event(
         return {"event": existing, "duplicate": True, "verification": None}
 
     decision = verifier.evaluate(event)
-    result = store.append_event(decision.event, supersedes_event_ids, expected_head_event_id)
+    result = store.append_event(
+        decision.event,
+        supersedes_event_ids,
+        expected_head_event_id,
+        allow_critical_relaxation=allow_critical_relaxation,
+    )
     result["verification"] = decision.to_dict()
     return result
